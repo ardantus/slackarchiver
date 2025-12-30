@@ -1,0 +1,6 @@
+.env
+
+# Ignore all contents of data folder (Slack exports and archives)
+data/*
+# But keep the folder itself
+!data/.gitkeep

@@ -1,0 +1,21 @@
+FROM alpine:latest
+
+# Install required tools
+RUN apk add --no-cache zip ca-certificates curl
+
+# Download and extract slackdump binary from deb package
+ARG SLACKDUMP_VERSION=3.1.11
+RUN apk add --no-cache binutils && \
+    curl -L "https://github.com/rusq/slackdump/releases/download/v${SLACKDUMP_VERSION}/slackdump_${SLACKDUMP_VERSION}_linux_amd64.deb" -o /tmp/slackdump.deb && \
+    ar x /tmp/slackdump.deb && \
+    tar -xzf data.tar.gz -C / && \
+    rm -rf /tmp/slackdump.deb control.tar.gz data.tar.gz debian-binary && \
+    apk del binutils
+
+
+
+# Create data directory
+WORKDIR /data
+
+# Set entrypoint
+ENTRYPOINT ["/bin/sh"]

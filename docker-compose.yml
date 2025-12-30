@@ -1,0 +1,130 @@
+version: '3.8'
+
+services:
+  archiver:
+    build:
+      context: .
+      dockerfile: Dockerfile.archiver
+    container_name: slack-archiver
+    environment:
+      - SLACK_TOKEN=${SLACK_TOKEN}
+      - SLACK_COOKIE=${SLACK_COOKIE}
+      - SYNC_INTERVAL=${SYNC_INTERVAL:-3600}
+      - EXPORT_DAYS=${EXPORT_DAYS:-0}  # 0 = all history, 7 = last week, 30 = last month
+      - DOWNLOAD_FILES=${DOWNLOAD_FILES:-false}  # true = download attachments, false = text only
+    volumes:
+      - ./data:/data
+      - slackdump-cache:/root/.cache/slackdump
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        echo 'Checking Slackdump workspace...';
+        
+        # Check if workspace already exists
+        if ! slackdump workspace list 2>&1 | grep -q '=>'; then
+          echo 'No workspace found. Importing credentials...';
+          
+          # Create env file for workspace import
+          echo "SLACK_TOKEN=$${SLACK_TOKEN}" > /tmp/slack.env
+          echo "SLACK_COOKIE=$${SLACK_COOKIE}" >> /tmp/slack.env
+          
+          # Import workspace credentials
+          slackdump workspace import /tmp/slack.env;
+          rm /tmp/slack.env;
+          
+          echo 'Workspace imported successfully!';
+        else
+          echo 'Workspace already configured.';
+        fi;
+        
+        echo 'Starting archiver service...';
+        while true; do
+          echo '[Archiver] Running slackdump export...';
+          
+          # Build export command
+          EXPORT_CMD="slackdump export -o /data/raw_export";
+          
+          # Add time filter if EXPORT_DAYS is set
+          if [ "$${EXPORT_DAYS}" -gt 0 ]; then
+            # Calculate timestamp for X days ago (Alpine/BusyBox compatible)
+            TIMESTAMP=$$(date -u -d "@$$(($(date +%s) - ($${EXPORT_DAYS} * 86400)))" +%Y-%m-%dT%H:%M:%S);
+            echo "[Archiver] Time filter: Last $${EXPORT_DAYS} days (from $$TIMESTAMP)";
+            EXPORT_CMD="$$EXPORT_CMD -time-from \"$$TIMESTAMP\"";
+          fi;
+          
+          # Add download flag if enabled
+          if [ "$${DOWNLOAD_FILES}" = "true" ]; then
+            echo "[Archiver] File downloads: ENABLED";
+            EXPORT_CMD="$$EXPORT_CMD -download";
+          else
+            echo "[Archiver] File downloads: DISABLED (text only)";
+          fi;
+          
+          # Execute export
+          eval $$EXPORT_CMD;
+          
+          if [ -d /data/raw_export ]; then
+            # Remove downloaded files if DOWNLOAD_FILES is disabled
+            if [ "$${DOWNLOAD_FILES}" != "true" ] && [ -d /data/raw_export/__uploads ]; then
+              echo "[Archiver] Removing downloaded files (DOWNLOAD_FILES=false)...";
+              rm -rf /data/raw_export/__uploads;
+            fi;
+            
+            echo '[Archiver] Creating zip archive...';
+            cd /data/raw_export && zip -r /data/latest.zip . -q;
+          else
+            echo '[Archiver] Warning: /data/raw_export not found, skipping zip creation';
+          fi;
+          
+          echo '[Archiver] Export completed. Sleeping for $${SYNC_INTERVAL} seconds...';
+          sleep $${SYNC_INTERVAL};
+        done
+    restart: unless-stopped
+
+  viewer:
+    image: python:3.9-slim
+    container_name: slack-viewer
+    ports:
+      - "4000:5000"
+    volumes:
+      - ./data:/data
+    depends_on:
+      - archiver
+    entrypoint: /bin/bash
+    command: >
+      -c "
+      echo 'Installing slack-export-viewer...';
+      pip install --no-cache-dir slack-export-viewer;
+      
+      echo 'Starting viewer service...';
+      LAST_MD5='';
+      while true; do
+        if [ ! -f /data/latest.zip ]; then
+          echo '[Viewer] Waiting for archiver to create initial backup...';
+          sleep 10;
+          continue;
+        fi;
+        
+        CURRENT_MD5=$$(md5sum /data/latest.zip | awk '{print $$1}');
+        
+        if [ \"$$CURRENT_MD5\" != \"$$LAST_MD5\" ]; then
+          echo '[Viewer] New archive detected (MD5: $$CURRENT_MD5). Restarting viewer...';
+          
+          pkill -f slack-export-viewer || true;
+          sleep 2;
+          
+          slack-export-viewer -z /data/latest.zip -p 5000 -I 0.0.0.0 --no-browser &
+          
+          LAST_MD5=$$CURRENT_MD5;
+          echo '[Viewer] Viewer started successfully. Access at http://localhost:4000';
+        fi;
+        
+        sleep 10;
+      done
+      "
+    restart: unless-stopped
+
+volumes:
+  data:
+  slackdump-cache:
